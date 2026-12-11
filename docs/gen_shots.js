@@ -61,6 +61,7 @@ function html(theme, collapsed) {
     font-family:"Segoe UI",system-ui,sans-serif;
     overflow:hidden;
   }
+  #ag-switcher-host{left:26px !important;top:24px !important;bottom:auto !important;}
 </style></head>
 <body>
 <script>localStorage.setItem('agp2-collapsed','${collapsed ? '1' : '0'}');localStorage.setItem('agp2-hide','0');localStorage.setItem('agp2-sort','fiveh');</script>

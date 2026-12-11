@@ -30,7 +30,7 @@ def hexrgb(h):
 
 def crop_panel(img):
     # panel sits at (26,24) css, scale 2 => (52,48); card 460 wide
-    return img.crop((36, 30, 1010, 830))
+    return img.crop((36, 30, 1010, 880))
 
 
 def crop_pill(img):

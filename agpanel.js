@@ -24,7 +24,7 @@ const UI_FILE = path.join(__dirname, 'ui.js');
 const CRED_PS1 = path.join(__dirname, 'cred.ps1');
 const PS_EXE = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
-const REPO = 'xRAYNERx/antigravity-auto-switcher';
+const REPO = 'owl-builds/antigravity-auto-switcher';
 const UPDATE_API = process.env.AG_UPDATE_API || 'https://api.github.com/repos/' + REPO + '/releases/latest';
 const UPDATE_CHECK_MS = 6 * 60 * 60 * 1000;
 const VERSION = (readJson(path.join(__dirname, 'version.json'), { version: '0.0.0' }).version) || '0.0.0';
@@ -33,12 +33,24 @@ const CLIENT_ID = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleuse
 const CLIENT_SECRET = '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';
 const QUOTA_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const OAUTH_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
+const OAUTH_SCOPES = [
+  'openid',
+  'email',
+  'profile',
+  'https://www.googleapis.com/auth/cloud-platform',
+  'https://www.googleapis.com/auth/userinfo.email',
+  'https://www.googleapis.com/auth/userinfo.profile',
+  'https://www.googleapis.com/auth/cclog',
+  'https://www.googleapis.com/auth/experimentsandconfigs',
+  'https://www.googleapis.com/auth/aicode',
+].join(' ');
 const POLL_MS = 2500;
 const SWITCH_TIMEOUT_MS = 95 * 1000;
 const REFRESH_MS = 30 * 1000;
-const AUTO_THRESHOLD_5H = 0.05;    // switch away when the 5h limit drops to 5%
+const AUTO_THRESHOLD_5H = 0.10;    // switch away when the 5h limit drops to 10%
 const AUTO_THRESHOLD_WEEK = 0.01;  // switch away when the weekly limit drops to 1% (regardless of 5h)
-const AUTO_CANDIDATE_MIN = 0.10;   // candidate must have at least 10% on both windows
+const AUTO_CANDIDATE_MIN = 0.15;   // candidate must have at least 15% on both windows
 const AUTO_COOLDOWN_MS = 120 * 1000;
 const AUTO_DRY_RUN = false;        // set true to only log the chosen target
 
@@ -55,19 +67,37 @@ const state = {
   updateError: '',
   imageQuota: null,
   switchedAt: 0,
+  oauthPending: false,
+  pendingSwitch: null,
+  promptBusy: false,
 };
 
 let cdp = null;
 let cdpUrl = null;
 let injecting = false;
 let busy = false;
+let refreshing = false;
 let lastSwitchAt = 0;
+let quotaCache = null;
+let oauthServer = null;
+let oauthTimer = null;
+let autoSwitchDismissedFor = '';
 let imageQuotas = {};   // email -> { model, reset, at, dismissedAt }
 let legacyQuota = null; // old single-account image_quota.json, bound to the active account later
 
 // ---------------------------------------------------------------------------
 // logging
 // ---------------------------------------------------------------------------
+function rotateLog() {
+  try {
+    const st = fs.statSync(LOG_FILE);
+    if (st.size > 512 * 1024) {
+      const buf = fs.readFileSync(LOG_FILE);
+      fs.writeFileSync(LOG_FILE, buf.slice(-128 * 1024));
+    }
+  } catch (e) { /* ignore */ }
+}
+
 function log(...args) {
   const line = new Date().toISOString() + ' ' + args.map(String).join(' ');
   try {
@@ -91,9 +121,11 @@ function writeJson(file, obj) {
 }
 
 function loadCache() {
-  const c = readJson(CACHE_FILE, { accounts: {} });
-  if (!c.accounts) c.accounts = {};
-  return c;
+  if (!quotaCache) {
+    quotaCache = readJson(CACHE_FILE, { accounts: {} });
+    if (!quotaCache.accounts) quotaCache.accounts = {};
+  }
+  return quotaCache;
 }
 
 function loadImageQuotas() {
@@ -245,7 +277,7 @@ async function requestJson(url, opts = {}) {
     const mod = u.protocol === 'http:' ? http : https;
     const reqOpts = {
       hostname: u.hostname,
-      port: u.port || 443,
+      port: u.port || (u.protocol === 'http:' ? 80 : 443),
       path: u.pathname + u.search,
       method: opts.method || 'GET',
       headers: Object.assign(
@@ -372,18 +404,30 @@ async function lsEmail() {
 
 function parseQuota(obj) {
   const groups = (obj && (obj.groups || (obj.response && obj.response.groups))) || [];
-  const out = { fiveh: null, weekly: null };
+  const out = { fiveh: null, weekly: null, hasGemini: false, claude: null };
   for (const g of groups) {
-    const name = String(g.displayName || '');
-    if (!/gemini/i.test(name)) continue;
+    const isGeminiGroup = /gemini/i.test(String(g && g.displayName || ''));
+    let fiveh = null;
+    let weekly = null;
     for (const b of g.buckets || []) {
       const win = String(b.window || '').toLowerCase();
+      const bid = String(b.bucketId || '').toLowerCase();
+      const is5h = win === '5h' || /(?:^|-)5h$/.test(bid);
+      const isWeekly = win === 'weekly' || /(?:^|-)weekly$/.test(bid);
+      if (!is5h && !isWeekly) continue;
       const q = {
         pct: typeof b.remainingFraction === 'number' ? b.remainingFraction : null,
         reset: b.resetTime || '',
       };
-      if (win === '5h') out.fiveh = q;
-      else if (win === 'weekly') out.weekly = q;
+      if (is5h && !fiveh) fiveh = q;
+      else if (isWeekly && !weekly) weekly = q;
+    }
+    if (isGeminiGroup) {
+      if (fiveh && !out.fiveh) out.fiveh = fiveh;
+      if (weekly && !out.weekly) out.weekly = weekly;
+      if (fiveh || weekly) out.hasGemini = true;
+    } else if (fiveh || weekly) {
+      if (!out.claude) out.claude = { fiveh, weekly };
     }
   }
   return out;
@@ -460,7 +504,7 @@ async function readCredential() {
 async function switchAccount(email) {
   const { list } = loadAccounts();
   const acc = list.find((a) => a.email === email);
-  if (!acc) throw new Error('аккаунт не сохранён');
+  if (!acc) throw new Error('Р°РєРєР°СѓРЅС‚ РЅРµ СЃРѕС…СЂР°РЅС‘РЅ');
 
   await refreshAccessToken(acc);
   const cur = await readCredential();
@@ -501,30 +545,40 @@ async function switchAccount(email) {
 // ---------------------------------------------------------------------------
 // state building
 // ---------------------------------------------------------------------------
-function cacheQuota(email, q) {
+function cacheQuota(email, q, deferSave) {
   const c = loadCache();
   c.accounts[email] = {
     fiveh: q.fiveh,
     weekly: q.weekly,
+    hasGemini: !!q.hasGemini,
+    claude: q.claude || null,
     updated: Date.now(),
     broken: false,
   };
-  saveCache(c);
+  if (!deferSave) saveCache(c);
 }
 
 /** A saved account can lose its Antigravity licence (HTTP 403): remember that. */
-function markAccountBroken(email, broken) {
+function markAccountBroken(email, broken, deferSave) {
   const c = loadCache();
   if (!c.accounts[email]) c.accounts[email] = {};
   c.accounts[email].broken = !!broken;
-  saveCache(c);
+  if (!deferSave) saveCache(c);
 }
 
 function fromCache(email) {
   const c = loadCache();
   const v = c.accounts[email];
-  if (!v) return { fiveh: null, weekly: null, updated: 0, broken: false, source: 'none' };
-  return { fiveh: v.fiveh, weekly: v.weekly, updated: v.updated, broken: !!v.broken, source: 'cache' };
+  if (!v) return { fiveh: null, weekly: null, hasGemini: false, claude: null, updated: 0, broken: false, source: 'none' };
+  return {
+    fiveh: v.hasGemini ? v.fiveh : null,
+    weekly: v.hasGemini ? v.weekly : null,
+    hasGemini: !!v.hasGemini,
+    claude: v.claude || null,
+    updated: v.updated,
+    broken: !!v.broken,
+    source: 'cache',
+  };
 }
 
 async function buildStateBase() {
@@ -538,12 +592,14 @@ async function buildStateBase() {
     } catch (e) { /* ignore */ }
   }
   if (!active) active = state.active || '';
-  state.active = active;
+  const activeLower = active.toLowerCase();
+  const matchedActive = list.find((a) => a.email.toLowerCase() === activeLower);
+  state.active = matchedActive ? matchedActive.email : active;
   let lsOk = false;
   const out = [];
   for (const acc of list) {
     let q = null;
-    if (acc.email === active) {
+    if (activeLower && acc.email.toLowerCase() === activeLower) {
       try {
         q = await lsQuota();
         cacheQuota(acc.email, q);
@@ -554,12 +610,13 @@ async function buildStateBase() {
     }
     if (!q) {
       const c = fromCache(acc.email);
-      q = { fiveh: c.fiveh, weekly: c.weekly, updated: c.updated, broken: c.broken };
+      q = { fiveh: c.fiveh, weekly: c.weekly, claude: c.claude, updated: c.updated, broken: c.broken };
     }
     out.push({
       email: acc.email,
       fiveh: q.fiveh,
       weekly: q.weekly,
+      claude: q.claude || null,
       updated: q.updated || 0,
       broken: !!q.broken,
     });
@@ -568,19 +625,31 @@ async function buildStateBase() {
   return lsOk;
 }
 
-/** Live Google requests for every account (including the active one). Needs working network / VPN. */
-async function tryOnlineQuotas() {
+/** Live Google requests for non-active accounts (and active only if LS failed). Needs working network / VPN. */
+async function tryOnlineQuotas(skipEmail) {
   const { list } = loadAccounts();
   let activeFresh = false;
+  let cacheDirty = false;
+  const skipLower = skipEmail ? skipEmail.toLowerCase() : '';
   await Promise.all(
     list.map(async (acc) => {
+      if (skipLower && acc.email.toLowerCase() === skipLower) return;
       try {
         const q = await directQuota(acc);
-        cacheQuota(acc.email, q);
+        const existing = loadCache().accounts[acc.email];
+        const merged = {
+          fiveh: q.hasGemini ? q.fiveh : (existing && existing.hasGemini ? existing.fiveh : null),
+          weekly: q.hasGemini ? q.weekly : (existing && existing.hasGemini ? existing.weekly : null),
+          hasGemini: !!(q.hasGemini || (existing && existing.hasGemini)),
+          claude: q.claude || (existing && existing.claude) || null,
+        };
+        cacheQuota(acc.email, merged, true);
+        cacheDirty = true;
         const row = state.accounts.find((x) => x.email === acc.email);
         if (row) {
-          row.fiveh = q.fiveh;
-          row.weekly = q.weekly;
+          row.fiveh = merged.fiveh;
+          row.weekly = merged.weekly;
+          row.claude = merged.claude;
           row.updated = Date.now();
           row.broken = false;
         }
@@ -590,12 +659,14 @@ async function tryOnlineQuotas() {
         const row = state.accounts.find((x) => x.email === acc.email);
         if (row && /403/.test(msg)) {
           row.broken = true;
-          markAccountBroken(acc.email, true);
+          markAccountBroken(acc.email, true, true);
+          cacheDirty = true;
         }
         log('quota ' + acc.email + ': ' + msg.slice(0, 120));
       }
     })
   );
+  if (cacheDirty) saveCache(loadCache());
   return activeFresh;
 }
 
@@ -785,7 +856,7 @@ async function doUpdate() {
     await sleep(800);
     process.exit(0);
   } catch (e) {
-    state.updateError = 'Не удалось обновить: ' + e.message;
+    state.updateError = 'РќРµ СѓРґР°Р»РѕСЃСЊ РѕР±РЅРѕРІРёС‚СЊ: ' + e.message;
     state.updateBusy = false;
     state.updateProgress = 0;
     busy = false;
@@ -823,6 +894,11 @@ class Cdp {
       };
       ws.onclose = () => {
         c.closed = true;
+        for (const p of c.pending.values()) {
+          clearTimeout(p.timer);
+          p.reject(new Error('cdp closed'));
+        }
+        c.pending.clear();
         if (c.onclose) c.onclose();
       };
       ws.onmessage = (ev) => {
@@ -831,6 +907,7 @@ class Cdp {
         if (msg.id && c.pending.has(msg.id)) {
           const p = c.pending.get(msg.id);
           c.pending.delete(msg.id);
+          clearTimeout(p.timer);
           if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
           else p.resolve(msg.result);
         } else if (msg.method) {
@@ -849,14 +926,20 @@ class Cdp {
     if (this.closed) return Promise.reject(new Error('cdp closed'));
     return new Promise((resolve, reject) => {
       const id = ++this.id;
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params: params || {} }));
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
           reject(new Error('cdp timeout ' + method));
         }
       }, 60000);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params: params || {} }));
+      } catch (e) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(e);
+      }
     });
   }
 
@@ -918,12 +1001,7 @@ async function pushState() {
   } catch (e) { /* ignore */ }
 }
 
-async function addCurrentAccount() {
-  const cred = await readCredential();
-  if (!cred || !cred.id_token_email || !cred.token || !cred.token.refresh_token) {
-    throw new Error('не удалось прочитать текущий токен из хранилища');
-  }
-  const email = cred.id_token_email;
+function saveAddedAccount(email, tokenObj, authMethod) {
   const data = readJson(ACCOUNTS_FILE, { accounts: {} });
   data.accounts = data.accounts || {};
   data.accounts[email] = {
@@ -931,13 +1009,186 @@ async function addCurrentAccount() {
     label: email,
     added_at: new Date().toISOString().slice(0, 16).replace('T', ' '),
     cred_blob: {
-      token: cred.token,
-      auth_method: cred.auth_method || 'consumer',
+      token: tokenObj,
+      auth_method: authMethod || 'consumer',
       id_token_email: email,
     },
   };
   writeJson(ACCOUNTS_FILE, data);
+}
+
+async function addCurrentAccount() {
+  const cred = await readCredential();
+  if (!cred || !cred.id_token_email || !cred.token || !cred.token.refresh_token) {
+    throw new Error('РЅРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕС‡РёС‚Р°С‚СЊ С‚РµРєСѓС‰РёР№ С‚РѕРєРµРЅ РёР· С…СЂР°РЅРёР»РёС‰Р°');
+  }
+  const email = cred.id_token_email;
+  saveAddedAccount(email, cred.token, cred.auth_method || 'consumer');
   return email;
+}
+
+function decodeJwtEmail(idToken) {
+  try {
+    const parts = String(idToken || '').split('.');
+    if (parts.length < 2) return '';
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    return payload.email || '';
+  } catch (e) {
+    return '';
+  }
+}
+
+function openExternalUrl(url) {
+  log('opening external url:', String(url).slice(0, 80));
+  execFile('explorer.exe', [String(url)], (err) => {
+    // explorer.exe С‡Р°СЃС‚Рѕ РІРѕР·РІСЂР°С‰Р°РµС‚ РєРѕРґ 1 РїРѕСЃР»Рµ РїРµСЂРµРґР°С‡Рё URL Р±СЂР°СѓР·РµСЂСѓ, СЌС‚Рѕ РЅРѕСЂРјР°Р»СЊРЅРѕ
+    if (err && err.code !== 1) log('openExternalUrl error:', err.message);
+  });
+}
+
+function oauthHtml(title, body, ok) {
+  const color = ok ? '#50FA7B' : '#FF5555';
+  return '<!doctype html><html><head><meta charset="utf-8"><title>' + title + '</title>' +
+    '<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;' +
+    'background:#1e1f29;color:#f8f8f2;font-family:system-ui,sans-serif}' +
+    '.box{background:#282a36;border:1px solid rgba(255,255,255,.1);border-radius:14px;padding:28px 34px;' +
+    'max-width:440px;text-align:center;box-shadow:0 18px 44px rgba(0,0,0,.45)}' +
+    'h2{margin:0 0 10px;font-size:18px;color:' + color + '}p{margin:0;font-size:14px;opacity:.85;line-height:1.5}</style>' +
+    '</head><body><div class="box"><h2>' + title + '</h2><p>' + body + '</p></div></body></html>';
+}
+
+function stopOAuthServer() {
+  if (oauthTimer) { clearTimeout(oauthTimer); oauthTimer = null; }
+  if (oauthServer) { try { oauthServer.close(); } catch (e) {} oauthServer = null; }
+  if (state.oauthPending) {
+    state.oauthPending = false;
+  }
+}
+
+async function startOAuthAdd() {
+  stopOAuthServer();
+  state.error = '';
+  state.oauthPending = true;
+  await pushState();
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      if (u.pathname === '/start') {
+        const port = server.address().port;
+        const redirectUri = 'http://127.0.0.1:' + port + '/callback';
+        const params = new URLSearchParams({
+          client_id: CLIENT_ID,
+          redirect_uri: redirectUri,
+          response_type: 'code',
+          scope: OAUTH_SCOPES,
+          access_type: 'offline',
+          prompt: 'consent select_account',
+        });
+        res.writeHead(302, { Location: OAUTH_AUTH_URL + '?' + params.toString() });
+        res.end();
+        return;
+      }
+      if (u.pathname !== '/callback') {
+        res.writeHead(404); res.end('Not found'); return;
+      }
+      const errParam = u.searchParams.get('error');
+      const code = u.searchParams.get('code');
+      if (errParam || !code) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(oauthHtml('Р’С…РѕРґ РѕС‚РјРµРЅС‘РЅ', 'РђРІС‚РѕСЂРёР·Р°С†РёСЏ РЅРµ Р·Р°РІРµСЂС€РµРЅР° (' + (errParam || 'РЅРµС‚ РєРѕРґР°') + '). РњРѕР¶РµС‚Рµ Р·Р°РєСЂС‹С‚СЊ РІРєР»Р°РґРєСѓ.', false));
+        stopOAuthServer();
+        state.error = 'РђРІС‚РѕСЂРёР·Р°С†РёСЏ РѕС‚РјРµРЅРµРЅР°: ' + (errParam || 'РЅРµС‚ РєРѕРґР°');
+        await pushState();
+        return;
+      }
+
+      const port = server.address().port;
+      const redirectUri = 'http://127.0.0.1:' + port + '/callback';
+      const body = new URLSearchParams({
+        code,
+        client_id: CLIENT_ID,
+        client_secret: CLIENT_SECRET,
+        redirect_uri: redirectUri,
+        grant_type: 'authorization_code',
+      }).toString();
+
+      const tokRes = await requestJson(TOKEN_URL, {
+        method: 'POST',
+        timeout: 15000,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body,
+      });
+
+      if (tokRes.status !== 200 || !tokRes.json || !tokRes.json.refresh_token) {
+        const errMsg = (tokRes.json && (tokRes.json.error_description || tokRes.json.error)) || ('HTTP ' + tokRes.status);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(oauthHtml('РћС€РёР±РєР° РІС…РѕРґР°', 'РќРµ СѓРґР°Р»РѕСЃСЊ РїРѕР»СѓС‡РёС‚СЊ refresh_token: ' + errMsg, false));
+        stopOAuthServer();
+        state.error = 'РћС€РёР±РєР° OAuth: ' + errMsg;
+        await pushState();
+        return;
+      }
+
+      const j = tokRes.json;
+      let email = decodeJwtEmail(j.id_token);
+      if (!email && j.access_token) {
+        try {
+          const ui = await requestJson('https://www.googleapis.com/oauth2/v2/userinfo', {
+            timeout: 8000,
+            headers: { Authorization: 'Bearer ' + j.access_token },
+          });
+          if (ui.status === 200 && ui.json && ui.json.email) email = ui.json.email;
+        } catch (e) { /* ignore */ }
+      }
+      if (!email) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(oauthHtml('РћС€РёР±РєР° РІС…РѕРґР°', 'РќРµ СѓРґР°Р»РѕСЃСЊ РѕРїСЂРµРґРµР»РёС‚СЊ email Р°РєРєР°СѓРЅС‚Р°.', false));
+        stopOAuthServer();
+        state.error = 'РќРµ СѓРґР°Р»РѕСЃСЊ РѕРїСЂРµРґРµР»РёС‚СЊ email РЅРѕРІРѕРіРѕ Р°РєРєР°СѓРЅС‚Р°.';
+        await pushState();
+        return;
+      }
+
+      const expiresIn = j.expires_in || 3600;
+      const tokenObj = {
+        access_token: j.access_token || '',
+        token_type: j.token_type || 'Bearer',
+        refresh_token: j.refresh_token,
+        expiry: new Date(Date.now() + expiresIn * 1000).toISOString().replace('.000Z', 'Z'),
+        expires_in: expiresIn,
+      };
+      saveAddedAccount(email, tokenObj, 'consumer');
+      log('added account via OAuth:', email);
+
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(oauthHtml('РђРєРєР°СѓРЅС‚ РґРѕР±Р°РІР»РµРЅ', 'РђРєРєР°СѓРЅС‚ <b>' + email + '</b> СЃРѕС…СЂР°РЅС‘РЅ РІ Antigravity Switcher.<br>Р­С‚Сѓ РІРєР»Р°РґРєСѓ РјРѕР¶РЅРѕ Р·Р°РєСЂС‹С‚СЊ.', true));
+      stopOAuthServer();
+      await refreshAll();
+    } catch (e) {
+      try {
+        res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(oauthHtml('РћС€РёР±РєР°', String(e.message || e), false));
+      } catch (e2) { /* ignore */ }
+      stopOAuthServer();
+      state.error = 'РћС€РёР±РєР° OAuth: ' + (e.message || e);
+      await pushState();
+    }
+  });
+
+  oauthServer = server;
+  server.listen(0, '127.0.0.1', () => {
+    const port = server.address().port;
+    const startUrl = 'http://127.0.0.1:' + port + '/start';
+    log('opening OAuth browser flow on port', port);
+    openExternalUrl(startUrl);
+  });
+
+  oauthTimer = setTimeout(async () => {
+    if (!oauthServer) return;
+    stopOAuthServer();
+    await pushState();
+  }, 3 * 60 * 1000);
 }
 
 async function handleCommand(raw) {
@@ -953,9 +1204,70 @@ async function handleCommand(raw) {
       log('added account', email);
       await refreshAll();
     } catch (e) {
-      state.error = 'Не удалось добавить аккаунт: ' + e.message;
+      state.error = 'РќРµ СѓРґР°Р»РѕСЃСЊ РґРѕР±Р°РІРёС‚СЊ Р°РєРєР°СѓРЅС‚: ' + e.message;
       await pushState();
     }
+  } else if (msg.cmd === 'addOAuth') {
+    if (busy) return;
+    await startOAuthAdd();
+  } else if (msg.cmd === 'cancelOAuth') {
+    stopOAuthServer();
+    await pushState();
+  } else if (msg.cmd === 'remove' && msg.email) {
+    if (busy) return;
+    const email = String(msg.email);
+    const data = readJson(ACCOUNTS_FILE, { accounts: {} });
+    if (data.accounts && data.accounts[email]) {
+      delete data.accounts[email];
+      writeJson(ACCOUNTS_FILE, data);
+    }
+    const c = loadCache();
+    if (c.accounts && c.accounts[email]) {
+      delete c.accounts[email];
+      saveCache(c);
+    }
+    if (imageQuotas[email]) {
+      delete imageQuotas[email];
+      saveImageQuotas();
+    }
+    if (state.pendingSwitch && state.pendingSwitch.email === email) {
+      state.pendingSwitch = null;
+      state.warn = '';
+    }
+    log('removed account', email);
+    await refreshAll();
+  } else if (msg.cmd === 'openUrl') {
+    const u = String(msg.url || '');
+    if (/^https:\/\/github\.com\/xRAYNERx\/antigravity-auto-switcher/i.test(u)) {
+      openExternalUrl(u);
+    }
+  } else if (msg.cmd === 'quit') {
+    log('quit requested from UI');
+    stopOAuthServer();
+    try { await evaluate('window.__agSwitcher && window.__agSwitcher.destroy()'); } catch (e) { /* ignore */ }
+    if (cdp) cdp.close();
+    try {
+      if (parseInt(fs.readFileSync(LOCK_FILE, 'utf8'), 10) === process.pid) fs.unlinkSync(LOCK_FILE);
+    } catch (e) { /* ignore */ }
+    process.exit(0);
+  } else if (msg.cmd === 'promptBusy') {
+    state.promptBusy = !!msg.busy;
+    if (!state.promptBusy && state.pendingSwitch && !busy && Date.now() - lastSwitchAt >= AUTO_COOLDOWN_MS) {
+      const targetEmail = state.pendingSwitch.email;
+      const reason = state.pendingSwitch.reason || '';
+      if (!(await checkPromptBusy())) {
+        log('deferred auto switch executing now (' + reason + '): target', targetEmail);
+        await doSwitch(targetEmail, true);
+      }
+    }
+  } else if (msg.cmd === 'switchNow') {
+    if (busy || !state.pendingSwitch) return;
+    await doSwitch(state.pendingSwitch.email, true);
+  } else if (msg.cmd === 'cancelAutoSwitch') {
+    autoSwitchDismissedFor = state.active || '';
+    state.pendingSwitch = null;
+    state.warn = 'РђРІС‚РѕРїРµСЂРµРєР»СЋС‡РµРЅРёРµ РѕС‚РјРµРЅРµРЅРѕ РґР»СЏ С‚РµРєСѓС‰РµРіРѕ Р°РєРєР°СѓРЅС‚Р°.';
+    await pushState();
   } else if (msg.cmd === 'refresh') {
     if (busy) return;
     await refreshAll();
@@ -1010,7 +1322,15 @@ function quotaScore(a) {
   return Math.min(f, w);
 }
 
-/** Switch away before the active account hits zero (5h or weekly below 5%). */
+async function checkPromptBusy() {
+  try {
+    const res = await evaluate('!!(window.__agSwitcher && window.__agSwitcher.isPromptBusy && window.__agSwitcher.isPromptBusy())');
+    state.promptBusy = !!res;
+  } catch (e) { /* ignore */ }
+  return state.promptBusy;
+}
+
+/** Switch away before the active account hits zero (5h <= 10% or weekly <= 1%), deferring if prompt is running. */
 async function maybeAutoSwitch(activeDataOk) {
   if (busy || !state.active || !activeDataOk) return;
   if (Date.now() - lastSwitchAt < AUTO_COOLDOWN_MS) return;
@@ -1019,8 +1339,9 @@ async function maybeAutoSwitch(activeDataOk) {
   const fivehLow = active.fiveh && active.fiveh.pct != null && active.fiveh.pct <= AUTO_THRESHOLD_5H;
   const weekLow = active.weekly && active.weekly.pct != null && active.weekly.pct <= AUTO_THRESHOLD_WEEK;
   if (!fivehLow && !weekLow) {
-    if (state.warn) {
+    if (state.warn || state.pendingSwitch) {
       state.warn = '';
+      state.pendingSwitch = null;
       await pushState();
     }
     return;
@@ -1032,10 +1353,15 @@ async function maybeAutoSwitch(activeDataOk) {
     a.weekly && a.weekly.pct != null && a.weekly.pct > AUTO_CANDIDATE_MIN
   );
   if (!candidates.length) {
+    state.pendingSwitch = null;
     if (!state.warn) {
-      state.warn = 'Лимит на исходе, но запасного аккаунта с нормальным остатком нет.';
+      state.warn = 'Р›РёРјРёС‚ РЅР° РёСЃС…РѕРґРµ, РЅРѕ Р·Р°РїР°СЃРЅРѕРіРѕ Р°РєРєР°СѓРЅС‚Р° СЃ РЅРѕСЂРјР°Р»СЊРЅС‹Рј РѕСЃС‚Р°С‚РєРѕРј РЅРµС‚.';
       await pushState();
     }
+    return;
+  }
+  if (autoSwitchDismissedFor && autoSwitchDismissedFor === state.active) {
+    state.pendingSwitch = null;
     return;
   }
   candidates.sort((a, b) => quotaScore(b) - quotaScore(a));
@@ -1045,8 +1371,18 @@ async function maybeAutoSwitch(activeDataOk) {
     return;
   }
   const reason = weekLow
-    ? 'weekly ' + ((active.weekly.pct || 0) * 100).toFixed(1) + '%'
-    : '5h ' + ((active.fiveh.pct || 0) * 100).toFixed(1) + '%';
+    ? 'РЅРµРґРµР»СЏ ' + ((active.weekly.pct || 0) * 100).toFixed(1) + '%'
+    : '5С‡ ' + ((active.fiveh.pct || 0) * 100).toFixed(1) + '%';
+
+  if (await checkPromptBusy()) {
+    const changed = !state.pendingSwitch || state.pendingSwitch.email !== target.email;
+    state.pendingSwitch = { email: target.email, reason };
+    state.warn = 'Р›РёРјРёС‚ РЅР° РёСЃС…РѕРґРµ (' + reason + ') вЂ” РїРµСЂРµРєР»СЋС‡Сѓ РЅР° ' + target.email + ' РїРѕСЃР»Рµ Р·Р°РІРµСЂС€РµРЅРёСЏ РїСЂРѕРјРїС‚Р°.';
+    if (changed) log('auto switch deferred (prompt busy): target', target.email, reason);
+    await pushState();
+    return;
+  }
+
   log('auto switch (' + reason + ' left): target', target.email, 'score', quotaScore(target).toFixed(3));
   await doSwitch(target.email, true);
 }
@@ -1056,14 +1392,16 @@ async function doSwitch(email, auto) {
   busy = true;
   state.switching = email;
   state.autoSwitching = auto ? email : '';
+  state.pendingSwitch = null;
   state.error = '';
   state.warn = '';
+  autoSwitchDismissedFor = '';
   await pushState();
   log(auto ? 'auto switch ->' : 'switch ->', email);
   try {
     const ok = await switchAccount(email);
     if (!ok) {
-      state.error = 'АГ не подхватил аккаунт за 95 секунд. Попробуй ещё раз или перезапусти АГ.';
+      state.error = 'РђР“ РЅРµ РїРѕРґС…РІР°С‚РёР» Р°РєРєР°СѓРЅС‚ Р·Р° 95 СЃРµРєСѓРЅРґ. РџРѕРїСЂРѕР±СѓР№ РµС‰С‘ СЂР°Р· РёР»Рё РїРµСЂРµР·Р°РїСѓСЃС‚Рё РђР“.';
       log('switch timeout');
     } else {
       state.active = email;
@@ -1077,11 +1415,11 @@ async function doSwitch(email, auto) {
       return;
     }
   } catch (e) {
-    let msg = e.message || 'неизвестная ошибка';
+    let msg = e.message || 'РЅРµРёР·РІРµСЃС‚РЅР°СЏ РѕС€РёР±РєР°';
     if (/token refresh HTTP 400/.test(msg)) {
-      msg = 'токен этого аккаунта устарел. Зайди в него вручную в АГ (Настройки → аккаунт) и попробуй снова.';
+      msg = 'С‚РѕРєРµРЅ СЌС‚РѕРіРѕ Р°РєРєР°СѓРЅС‚Р° СѓСЃС‚Р°СЂРµР». Р—Р°Р№РґРё РІ РЅРµРіРѕ РІСЂСѓС‡РЅСѓСЋ РІ РђР“ (РќР°СЃС‚СЂРѕР№РєРё в†’ Р°РєРєР°СѓРЅС‚) Рё РїРѕРїСЂРѕР±СѓР№ СЃРЅРѕРІР°.';
     }
-    state.error = 'Ошибка: ' + msg;
+    state.error = 'РћС€РёР±РєР°: ' + msg;
     log('switch error:', e.message);
   } finally {
     state.switching = null;
@@ -1092,19 +1430,22 @@ async function doSwitch(email, auto) {
 }
 
 async function refreshAll() {
-  if (busy) return;
-  if (state.imageQuota && Date.parse(state.imageQuota.reset) <= Date.now()) {
-    pruneImageQuotas();
-    await pushState();
-  }
+  if (busy || refreshing) return;
+  refreshing = true;
   try {
+    if (state.imageQuota && Date.parse(state.imageQuota.reset) <= Date.now()) {
+      pruneImageQuotas();
+      await pushState();
+    }
     const lsOk = await buildStateBase();
     await pushState();
-    const onlineOk = await tryOnlineQuotas();
+    const onlineOk = await tryOnlineQuotas(lsOk ? state.active : '');
     await pushState();
     await maybeAutoSwitch(lsOk || onlineOk);
   } catch (e) {
     log('refresh error:', e.message);
+  } finally {
+    refreshing = false;
   }
 }
 
@@ -1129,6 +1470,7 @@ async function attach() {
   });
   cdp.on('Page.loadEventFired', () => {
     setTimeout(async () => {
+      if (!cdp || cdp.closed) return;
       try {
         await cdp.send('Runtime.addBinding', { name: '__agSwitcherSend' });
       } catch (e) { /* ignore */ }
@@ -1186,10 +1528,12 @@ async function main() {
     } catch (e) { /* ignore */ }
   });
 
+  rotateLog();
   log('daemon start');
   imageQuotas = loadImageQuotas();
   pruneImageQuotas();
   await tick();
+  refreshAll();
 
   // after a self-update the window still runs the old UI; reload it once
   const flag = path.join(SW_DATA, 'updated.flag');
